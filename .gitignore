@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .DS_Store
 docs/muse/
+docs/tailpulse-demo.mp4
