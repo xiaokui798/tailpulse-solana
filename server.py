@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -217,36 +218,46 @@ def get_sol_price_usd() -> tuple[str, float]:
     return "unavailable", 0.0
 
 
+_LARGEST_COOLDOWN_UNTIL = 0.0
+
+
 def solana_rpc(method: str, params: list[Any]) -> Any:
     """Rate-paced Solana JSON-RPC call with automatic failover across public RPC nodes."""
-    global _LAST_RPC_AT
+    global _LAST_RPC_AT, _LARGEST_COOLDOWN_UNTIL
+    is_largest = method == "getTokenLargestAccounts"
+    if is_largest and time.time() < _LARGEST_COOLDOWN_UNTIL:
+        raise RuntimeError("largest-accounts public RPC cooldown")
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     last_err: Exception | None = None
     urls = list(SOLANA_RPC_FALLBACKS)
     # Prefer secondary public node first for heavy holder queries to avoid mainnet-beta 429s
-    if method == "getTokenLargestAccounts" and len(urls) > 1:
+    if is_largest and len(urls) > 1:
         urls = [urls[1], urls[0]]
+    max_attempts = 1 if is_largest else 2
+    rpc_timeout = 3.0 if is_largest else 14.0
     for url in urls:
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             with _RPC_LOCK:
                 gap = time.time() - _LAST_RPC_AT
-                if gap < 0.30:
-                    time.sleep(0.30 - gap)
+                if gap < 0.25:
+                    time.sleep(0.25 - gap)
                 _LAST_RPC_AT = time.time()
             try:
-                res = http_json(url, data=payload, timeout=14.0)
+                res = http_json(url, data=payload, timeout=rpc_timeout)
                 if "error" in res:
                     raise RuntimeError(res["error"].get("message", "rpc error"))
                 return res.get("result")
             except urllib.error.HTTPError as e:
                 last_err = e
-                if e.code == 429 and attempt == 0:
+                if e.code == 429 and attempt == 0 and max_attempts > 1:
                     time.sleep(0.8)
                     continue
                 break
             except Exception as e:
                 last_err = e
                 break
+    if is_largest:
+        _LARGEST_COOLDOWN_UNTIL = time.time() + 60.0
     raise last_err or RuntimeError("rpc failed")
 
 
@@ -534,7 +545,20 @@ def inspect_token(mint: str, base_url: str) -> dict:
     if cached:
         return cached
 
-    acc = solana_rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+    def _fetch_largest():
+        try:
+            return solana_rpc("getTokenLargestAccounts", [mint])
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_acc = ex.submit(solana_rpc, "getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+        f_mkt = ex.submit(fetch_token_market, mint)
+        f_la = ex.submit(_fetch_largest)
+        acc = f_acc.result()
+        mkt = f_mkt.result()
+        la = f_la.result()
+
     mint_info = extract_mint_info((acc or {}).get("value"))
     if not mint_info.get("exists"):
         raise ValueError("Mint account not found on Solana Mainnet.")
@@ -542,7 +566,6 @@ def inspect_token(mint: str, base_url: str) -> dict:
     top_holders = []
     top10_pct: float | None = None
     try:
-        la = solana_rpc("getTokenLargestAccounts", [mint])
         vals = (la or {}).get("value") or []
         supply_raw = mint_info["supplyRaw"]
         if supply_raw > 0 and vals:
@@ -556,7 +579,6 @@ def inspect_token(mint: str, base_url: str) -> dict:
     except Exception:
         top10_pct = None
 
-    mkt = fetch_token_market(mint)
     risk = score_risk(mint_info, top10_pct, mkt["reserveUsd"], mkt["volToLiq"], mkt["washRisk"])
     action_abs = f"{base_url}/api/actions/token/{mint}"
     dial_to = f"https://dial.to/?action=solana-action:{urllib.parse.quote(action_abs, safe='')}"
